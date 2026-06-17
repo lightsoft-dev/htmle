@@ -909,6 +909,7 @@
     // and could revive stale/garbled intermediate state. A non-blocking
     // recovery affordance can be added later.
     makeEditable();
+    startUndoTracking();
     state.appBar.classList.add('visible');
     state.editToggle.style.display = 'none';
     document.body.classList.add('htmle-body-pad');
@@ -927,6 +928,7 @@
 
   function exitEdit() {
     state.isEditing = false;
+    stopUndoTracking();
     makeEditable();
     hideBubble();
     hideSlashMenu();
@@ -1174,6 +1176,19 @@
         }
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          undo();
+          return;
+        }
+        if ((k === 'z' && e.shiftKey) || k === 'y') {
+          e.preventDefault();
+          redo();
+          return;
+        }
+      }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         if (state.isEditing) saveNow();
@@ -1239,6 +1254,225 @@
     state.bubble.querySelectorAll('button[data-block]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.block.toLowerCase() === block.toLowerCase());
     });
+  }
+
+  /* ---------- Undo / redo (snapshot-based) ---------- */
+
+  // Native undo breaks here because markdown shortcuts and block ops mutate the
+  // DOM manually (replaceChild/remove), bypassing the browser's undo stack and
+  // corrupting execCommand history. So we take over Ctrl+Z entirely: a
+  // MutationObserver records every CONTENT change into a snapshot stack, and
+  // undo/redo restore whole-content snapshots (+ caret). Editor UI mutations and
+  // contenteditable attribute toggles are filtered out so they never pollute it.
+
+  const undoState = {
+    stack: [],
+    index: -1,
+    commitTimer: null,
+    applying: false,
+    observer: null,
+  };
+
+  const OBSERVE_OPTS = {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+  };
+
+  function isUiNode(n) {
+    if (!n) return false;
+    if (n.nodeType === Node.ELEMENT_NODE) {
+      return (
+        (n.classList && n.classList.contains('htmle-ui')) ||
+        (n.closest && !!n.closest('.htmle-ui'))
+      );
+    }
+    if (n.nodeType === Node.TEXT_NODE) {
+      return n.parentElement ? !!n.parentElement.closest('.htmle-ui') : false;
+    }
+    return false;
+  }
+
+  // Content HTML minus editor UI and contenteditable attrs, so toggling
+  // editability never registers as a content change.
+  function contentSnapshotHtml() {
+    const clone = document.body.cloneNode(true);
+    clone.querySelectorAll('.htmle-ui').forEach((el) => el.remove());
+    clone
+      .querySelectorAll('[contenteditable]')
+      .forEach((el) => el.removeAttribute('contenteditable'));
+    return clone.innerHTML;
+  }
+
+  function contentTextWalker() {
+    return document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        return n.parentElement && n.parentElement.closest('.htmle-ui')
+          ? NodeFilter.FILTER_REJECT
+          : NodeFilter.FILTER_ACCEPT;
+      },
+    });
+  }
+
+  // Caret as a character offset within the content (UI text excluded).
+  function captureCaret() {
+    const sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    const range = sel.getRangeAt(0);
+    const container = range.startContainer;
+    const el =
+      container.nodeType === Node.TEXT_NODE ? container.parentElement : container;
+    if (!el || el.closest('.htmle-ui')) return null;
+    let offset = 0;
+    const walker = contentTextWalker();
+    let cur;
+    while ((cur = walker.nextNode())) {
+      if (cur === container) return offset + range.startOffset;
+      offset += cur.textContent.length;
+    }
+    return offset;
+  }
+
+  function placeCaret(textNode, offset) {
+    try {
+      const range = document.createRange();
+      range.setStart(textNode, Math.min(offset, textNode.textContent.length));
+      range.collapse(true);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const host =
+        textNode.parentElement &&
+        textNode.parentElement.closest(CONFIG.editableSelector);
+      if (host && host.focus) host.focus();
+    } catch (e) {}
+  }
+
+  function restoreCaret(offset) {
+    if (offset == null) return;
+    const walker = contentTextWalker();
+    let cur;
+    let last = null;
+    let remaining = offset;
+    while ((cur = walker.nextNode())) {
+      last = cur;
+      if (cur.textContent.length >= remaining) {
+        placeCaret(cur, remaining);
+        return;
+      }
+      remaining -= cur.textContent.length;
+    }
+    if (last) placeCaret(last, last.textContent.length);
+  }
+
+  function recordSnapshot() {
+    if (undoState.applying) return;
+    const html = contentSnapshotHtml();
+    const current = undoState.stack[undoState.index];
+    if (current && current.html === html) {
+      current.caret = captureCaret(); // content unchanged; keep caret fresh
+      return;
+    }
+    undoState.stack = undoState.stack.slice(0, undoState.index + 1); // drop redo
+    undoState.stack.push({ html, caret: captureCaret() });
+    undoState.index = undoState.stack.length - 1;
+    const MAX = 200;
+    while (undoState.stack.length > MAX) {
+      undoState.stack.shift();
+      undoState.index--;
+    }
+  }
+
+  function scheduleCommit() {
+    if (undoState.applying) return;
+    clearTimeout(undoState.commitTimer);
+    undoState.commitTimer = setTimeout(recordSnapshot, 350); // coalesce bursts
+  }
+
+  function commitPending() {
+    clearTimeout(undoState.commitTimer);
+    undoState.commitTimer = null;
+    recordSnapshot();
+  }
+
+  function relevantMutations(records) {
+    for (const r of records) {
+      if (r.type === 'attributes') {
+        if (r.attributeName === 'contenteditable') continue;
+        if (!isUiNode(r.target)) return true;
+      } else if (r.type === 'characterData') {
+        if (!isUiNode(r.target)) return true;
+      } else if (r.type === 'childList') {
+        const nodes = [...r.addedNodes, ...r.removedNodes];
+        if (nodes.some((n) => !isUiNode(n))) return true;
+      }
+    }
+    return false;
+  }
+
+  function startUndoTracking() {
+    if (!undoState.observer) {
+      undoState.observer = new MutationObserver((records) => {
+        if (undoState.applying) return;
+        if (relevantMutations(records)) scheduleCommit();
+      });
+    }
+    undoState.observer.observe(document.body, OBSERVE_OPTS);
+    if (!undoState.stack.length) recordSnapshot(); // seed initial state
+  }
+
+  function stopUndoTracking() {
+    commitPending();
+    if (undoState.observer) undoState.observer.disconnect();
+  }
+
+  function applySnapshot(snap) {
+    undoState.applying = true;
+    if (undoState.observer) undoState.observer.disconnect();
+    hideBubble();
+    hideSlashMenu();
+    hideBlockMenu();
+    // Replace content while preserving editor UI nodes.
+    [...document.body.childNodes].forEach((n) => {
+      if (
+        n.nodeType === Node.ELEMENT_NODE &&
+        n.classList &&
+        n.classList.contains('htmle-ui')
+      ) {
+        return;
+      }
+      n.remove();
+    });
+    const tmp = document.createElement('div');
+    tmp.innerHTML = snap.html;
+    const frag = document.createDocumentFragment();
+    while (tmp.firstChild) frag.appendChild(tmp.firstChild);
+    document.body.insertBefore(frag, document.body.firstChild);
+    makeEditable();
+    restoreCaret(snap.caret);
+    if (state.isEditing && undoState.observer) {
+      undoState.observer.observe(document.body, OBSERVE_OPTS);
+    }
+    undoState.applying = false;
+    scheduleAutoSave();
+    scheduleBackup();
+  }
+
+  function undo() {
+    if (!state.isEditing) return;
+    commitPending();
+    if (undoState.index <= 0) return;
+    undoState.index--;
+    applySnapshot(undoState.stack[undoState.index]);
+  }
+
+  function redo() {
+    if (!state.isEditing) return;
+    commitPending();
+    if (undoState.index >= undoState.stack.length - 1) return;
+    undoState.index++;
+    applySnapshot(undoState.stack[undoState.index]);
   }
 
   /* ---------- Init ---------- */
